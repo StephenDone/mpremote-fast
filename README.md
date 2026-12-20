@@ -37,7 +37,7 @@ MicroPython's import reads a module through a buffer of at most 255 bytes (`extm
 
 `mpremote` sends a short Python program to the board to set up the mount. `mpremote-fast` adds a read-ahead file class to that program before `mpremote` sends it. When a module is opened, the board fetches `--chunk` bytes in one request and answers the import's 249-byte reads from that buffer, fetching the next chunk only when it runs out.
 
-After a soft reset (Ctrl-D) in the REPL, `mpremote` sends the same program again to remount the folder, so the read-ahead should carry on working. That case has not been tested yet.
+After a soft reset (Ctrl-D) in the REPL, `mpremote` sends the same program again to remount the folder, so read-ahead carries on working. `tests/ctrl_d_remount.py` checks this.
 
 ## Compatibility
 
@@ -66,6 +66,14 @@ python tests/benchmark.py --port <port> --label "describe the link" --out result
 ```
 
 `tests/benchmark.py` generates test modules of about 1 KB, 10 KB and 100 KB as `.py` and `.mpy`, then imports each one with plain `mpremote` and with several chunk sizes, checking that every import produced the right module. `mpy-cross` must match the board's MicroPython version; without it, only `.py` modules are tested. Run `python tests/benchmark.py --help` for the options.
+
+To check that read-ahead survives a soft reset in the REPL:
+
+```
+python tests/ctrl_d_remount.py --port <port>
+```
+
+A script cannot type into `mpremote`'s REPL, so this test calls the function the REPL calls when you press Ctrl-D with a folder mounted (`write_ctrl_d()`), on a real connection. It presses Ctrl-D twice, with plain `mpremote` and with `--chunk`, and checks after each one that the board reset, that the folder was remounted, that read-ahead is on only with `--chunk`, and that a module imports correctly. It exits with status 1 if a check fails.
 
 ## Licence
 
