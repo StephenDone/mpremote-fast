@@ -1,9 +1,28 @@
 """mpremote-fast: mpremote with faster imports over `mount`.
 
-Usage:  python mpremote-fast.py [--chunk BYTES] [--dircache] [--mpy] <mpremote arguments...>
-e.g.    python mpremote-fast.py --chunk 16384 --mpy mount . run app.py
+Usage:  python mpremote-fast.py [--reset] [--chunk BYTES] [--dircache] [--mpy]
+            [--cache-on-board] [--clear-board-cache] <mpremote arguments...>
+e.g.    python mpremote-fast.py --reset --cache-on-board --chunk 16384 --mpy
+            connect COM5 mount . run app.py
+        python mpremote-fast.py --clear-board-cache connect COM5
 
-Without any of these options this is plain mpremote: nothing is patched.
+Without any of these options this is plain mpremote: nothing is patched. With
+any of them, mpremote also checks for replies from the board every 1 ms
+instead of every 10 ms.
+
+With --reset, the board is hard-reset (machine.reset(), without a soft reset
+first) and mpremote-fast waits until its port, taken from `connect <port>`,
+can be opened again, before mpremote starts.
+
+With --cache-on-board, the mount program that mpremote sends to the board
+each time it mounts (about 8 KB, 0.45 s on the board tested) is kept in the
+board's flash, in /.mpremote-fast, compiled to .mpy when mpy-cross matches the
+board. Later mounts load that copy with a short stub instead. The copy is
+named by a hash of the program, so new options or versions save a new copy,
+and only the newest is kept. If the copy is missing or fails to load, the
+program is sent as before and saved again. --clear-board-cache deletes
+/.mpremote-fast from the board, before anything else is done; given with only
+`connect <port>`, that is all it does.
 
 MicroPython's import reads a .py or .mpy file through a buffer of at most
 255 bytes (extmod/vfs_reader.c), and mpremote's mount asks for 249. Over
@@ -42,8 +61,8 @@ still does), and a file opened as foo.mpy reads the compiled module.
 Tracebacks name the source, e.g. /remote/lib/foo.py, with its line numbers.
 
 Only the mount code that mpremote sends to the board, and mpremote's command
-table, are changed, in memory: mpremote's installed files are not touched and
-nothing is stored on the board.
+table, are changed, in memory: mpremote's installed files are not touched, and
+nothing is stored on the board unless --cache-on-board is given.
 
 MIT licence. https://github.com/StephenDone/mpremote-fast
 """
@@ -418,6 +437,160 @@ def find_mpy_cross():
     return shutil.which("mpy-cross")
 
 
+# --- Faster polling -------------------------------------------------------------
+# mpremote's read_until() sleeps 10 ms whenever no data is waiting, so every
+# reply from the board can arrive up to 10 ms before the host looks at it. With
+# 1 ms, one app's start went from 1.93 s to 1.78 s (2 ms: 1.81 s; 0.5 ms: no
+# better than 1 ms). Only that sleep changes: the 10 ms pause between 256-byte
+# writes on boards without raw-paste mode paces data that has no flow control.
+POLL_SECONDS = 0.001
+
+
+def patch_poll():
+    real = transport_serial.time
+    import types
+
+    def sleep(seconds):
+        if seconds == 0.01 and sys._getframe(1).f_code.co_name == "read_until":
+            seconds = POLL_SECONDS
+        real.sleep(seconds)
+
+    shim = types.ModuleType("time")
+    shim.__dict__.update({k: v for k, v in vars(real).items() if not k.startswith("__")})
+    shim.sleep = sleep
+    transport_serial.time = shim
+
+
+# --- Mount program kept on the board (--cache-on-board) ------------------------
+# Each run, mpremote sends its mount program (about 8 KB with mpremote-fast's
+# additions) to the board, which took 0.45 s on the board tested. With
+# --cache-on-board, a compiled copy is kept in the board's flash, in
+# BOARD_DIR, named by a hash of the program, and a short stub loads it. If
+# there is no copy (or it fails to load), the program is sent as before and
+# then saved for next time. A new mpremote, mpremote-fast or set of options
+# changes the program, so its hash, and only the newest copy is kept.
+BOARD_DIR = "/.mpremote-fast"
+HOOK_FORMAT = "mpf-hook-1"  # change to invalidate every stored copy
+
+LOAD_STUB = """\
+try:
+ import sys
+ sys.path.insert(0, '%(dir)s')
+ try:
+  import %(mod)s as _mpf
+ finally:
+  sys.path.pop(0)
+ for _k in dir(_mpf):
+  if not _k.startswith('__') or _k == '__mount':
+   globals()[_k] = getattr(_mpf, _k)
+ print('MPF-LOADED')
+except Exception as e:
+ print('MPF-MISSING', repr(e))
+"""
+
+STORE_BEGIN = """\
+import os, binascii
+try:
+ os.mkdir('%(dir)s')
+except OSError:
+ pass
+_mpf_f = open('%(dir)s/%(mod)s.tmp', 'wb')
+"""
+STORE_CHUNK = "_mpf_f.write(binascii.a2b_base64(%r))"
+STORE_END = """\
+_mpf_f.close()
+del _mpf_f
+for _n in os.listdir('%(dir)s'):
+ if _n != '%(mod)s.tmp':
+  os.remove('%(dir)s/' + _n)
+os.rename('%(dir)s/%(mod)s.tmp', '%(dir)s/%(file)s')
+print('MPF-STORED')
+"""
+
+CLEAR_BOARD = """\
+import os
+try:
+ for _n in os.listdir('%(dir)s'):
+  os.remove('%(dir)s/' + _n)
+ os.rmdir('%(dir)s')
+ print('MPF-CLEARED')
+except OSError:
+ print('MPF-NOTHING')
+""" % {"dir": BOARD_DIR}
+
+
+def _hook_name(code):
+    return "hook_" + hashlib.sha1((HOOK_FORMAT + code).encode()).hexdigest()[:12]
+
+
+def _compile_hook(transport, code):
+    """The hook as .mpy bytes if mpy-cross matches the board, else as source."""
+    exe = find_mpy_cross()
+    if exe:
+        board_mpy = transport.eval("getattr(__import__('sys').implementation, '_mpy', 0)")
+        compiler = MPY or MpyCompiler(exe)
+        if board_mpy and (board_mpy & 0xFF, (board_mpy >> 8) & 3) == compiler.emits:
+            import tempfile
+            with tempfile.TemporaryDirectory() as tmp:
+                src, out = os.path.join(tmp, "hook.py"), os.path.join(tmp, "hook.mpy")
+                with open(src, "w", newline="\n") as f:
+                    f.write(code)
+                r = subprocess.run([exe, "-s", "mpremote-fast-hook", "-o", out, src],
+                                   capture_output=True)
+                if r.returncode == 0:
+                    with open(out, "rb") as f:
+                        return f.read(), ".mpy"
+    return code.encode("utf8"), ".py"
+
+
+def _store_hook(transport, original_exec, code, mod):
+    import binascii
+    data, ext = _compile_hook(transport, code)
+    names = {"dir": BOARD_DIR, "mod": mod, "file": mod + ext}
+    try:
+        original_exec(transport, STORE_BEGIN % names)
+        for i in range(0, len(data), 3072):
+            b64 = binascii.b2a_base64(data[i:i + 3072], newline=False).decode()
+            original_exec(transport, STORE_CHUNK % b64)
+        original_exec(transport, STORE_END % names)
+    except transport_serial.TransportExecError as er:
+        sys.stdout.write("mpremote-fast: could not keep the mount program on the board "
+                         "(%s); it will be sent each time\r\n" % er.error_output.strip())
+
+
+def patch_cache_on_board():
+    original_exec = transport_serial.SerialTransport.exec
+
+    def exec_(self, command, data_consumer=None):
+        code = transport_serial.fs_hook_code
+        if command is not code and command != code:
+            return original_exec(self, command, data_consumer)
+        mod = _hook_name(code)
+        out = original_exec(self, LOAD_STUB % {"dir": BOARD_DIR, "mod": mod})
+        if b"MPF-LOADED" in out:
+            return b""
+        ret = original_exec(self, code, data_consumer)
+        _store_hook(self, original_exec, code, mod)
+        return ret
+
+    transport_serial.SerialTransport.exec = exec_
+
+
+def clear_board_cache(port):
+    """Delete the mount program kept on the board by --cache-on-board."""
+    t = transport_serial.SerialTransport(port, baudrate=115200)
+    try:
+        t.enter_raw_repl(soft_reset=False)
+        out = t.exec(CLEAR_BOARD)
+    finally:
+        t.close()
+    if b"MPF-CLEARED" in out:
+        sys.stdout.write("mpremote-fast: removed %s from the board\n" % BOARD_DIR)
+    else:
+        sys.stdout.write("mpremote-fast: nothing to remove: %s is not on the board\n" % BOARD_DIR)
+    sys.stdout.flush()
+
+
 # --- Patching -----------------------------------------------------------------
 def _fail(msg="this mpremote version's mount code is not the one expected"):
     sys.exit("mpremote-fast: %s; use plain mpremote" % msg)
@@ -487,15 +660,93 @@ def take_options(argv):
     while len(argv) > 1:
         if argv[1].startswith("--chunk"):
             chunk = take_chunk_arg(argv)
-        elif argv[1] in ("--dircache", "--mpy"):
+        elif argv[1] in ("--dircache", "--mpy", "--reset", "--cache-on-board",
+                         "--clear-board-cache"):
             flags.add(argv.pop(1))
         else:
             break
+    take_options.reset = "--reset" in flags
+    take_options.cache_on_board = "--cache-on-board" in flags
+    take_options.clear_board_cache = "--clear-board-cache" in flags
     return chunk, "--dircache" in flags, "--mpy" in flags
+
+
+# --- Hard reset first (--reset) -------------------------------------------------
+def port_from_args(argv):
+    """The port given to mpremote's `connect`, or None."""
+    for i, a in enumerate(argv[1:-1], 1):
+        if a == "connect":
+            return argv[i + 1]
+    return None
+
+
+def hard_reset_and_wait(port, timeout=15.0, interrupt_after=3.0):
+    """Hard-reset the board (machine.reset()), then wait until it answers again.
+
+    No soft reset is done on the way in: on some boards a driver that is still
+    running does not survive one. Afterwards the port is opened, Enter sent,
+    and the board's ">" prompt awaited, again and again: a port on the chip's
+    own USB (TinyUSB) disappears or refuses to open while the board restarts,
+    but an ESP USB Serial/JTAG port, or a USB-serial bridge, stays open
+    throughout, so only an answer shows that the board is back. If the port
+    opens but nothing answers (a main.py running at boot, say), one Ctrl-C is
+    sent after `interrupt_after` seconds. Ports are opened and closed through
+    mpremote's own transport, which avoids a DTR/RTS sequence that resets ESP
+    chips on Windows.
+    """
+    import time
+
+    t = transport_serial.SerialTransport(port, baudrate=115200)
+    try:
+        t.enter_raw_repl(soft_reset=False)
+        t.exec_raw_no_follow("import time, machine; time.sleep_ms(100); machine.reset()")
+    finally:
+        t.close()
+    time.sleep(0.3)  # past the 100 ms before machine.reset(): the old program cannot answer
+    start = time.monotonic()
+    interrupted = False
+    while time.monotonic() - start < timeout:
+        try:
+            t = transport_serial.SerialTransport(port, baudrate=115200, timeout=0.05)
+        except transport_serial.TransportError:
+            time.sleep(0.02)
+            continue
+        try:
+            if not interrupted and time.monotonic() - start > interrupt_after:
+                t.serial.write(b"\x03")
+                interrupted = True
+            t.serial.write(b"\r")
+            if b">" in t.serial.read_until(b">", 256):
+                return
+        except OSError:
+            pass  # includes serial.SerialException: the board is still restarting
+        finally:
+            try:
+                t.close()
+            except OSError:
+                pass
+        time.sleep(0.02)
+    sys.exit("mpremote-fast: %s did not answer after the reset" % port)
 
 
 if __name__ == "__main__":
     chunk, dircache, mpy = take_options(sys.argv)
+    o = take_options
+    if chunk is not None or dircache or mpy or o.reset or o.cache_on_board or o.clear_board_cache:
+        patch_poll()
+    if o.reset or o.clear_board_cache:
+        port = port_from_args(sys.argv)
+        if not port:
+            sys.exit("mpremote-fast: --reset and --clear-board-cache need the port, "
+                     "given as `connect <port>`")
+        if o.clear_board_cache:
+            clear_board_cache(port)
+            if sys.argv[1:] == ["connect", port]:
+                sys.exit(0)  # nothing else asked for
+        if o.reset:
+            hard_reset_and_wait(port)
     if chunk is not None or dircache or mpy:
         patch(chunk, dircache, mpy)
+    if o.cache_on_board:
+        patch_cache_on_board()
     sys.exit(main.main())
